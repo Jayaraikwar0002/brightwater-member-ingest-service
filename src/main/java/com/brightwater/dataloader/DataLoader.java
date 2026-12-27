@@ -1,7 +1,9 @@
 package com.brightwater.dataloader;
 
 
+import com.brightwater.entity.ClinicalEvent;
 import com.brightwater.entity.SourceRecord;
+import com.brightwater.repository.ClinicalEventRepository;
 import com.brightwater.repository.SourceRecordRepository;
 import com.brightwater.service.MergeService;
 import tools.jackson.databind.JsonNode;

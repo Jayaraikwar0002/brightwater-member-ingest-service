@@ -1,5 +1,6 @@
 package com.brightwater.controller;
 
+import com.brightwater.entity.AuditLog;
 import com.brightwater.entity.Member;
 import com.brightwater.entity.MemberIdentity;
 import com.brightwater.repository.MemberIdentityRepository;
@@ -13,6 +14,8 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
+import com.brightwater.repository.AuditLogRepository;
+import com.brightwater.repository.CareGapRepository;
 
 import java.security.Principal;
 import java.time.LocalDate;
