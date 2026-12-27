@@ -1,26 +1,39 @@
 package com.brightwater.service;
 
+import com.brightwater.entity.CareGap;
 import com.brightwater.entity.MatchReview;
 import com.brightwater.entity.Member;
 import com.brightwater.entity.MemberIdentity;
 import com.brightwater.entity.SourceRecord;
+import com.brightwater.repository.CareGapRepository;
+import com.brightwater.repository.CareOutcomeRepository;
+import com.brightwater.repository.ClinicalEventRepository;
 import com.brightwater.repository.MatchReviewRepository;
 import com.brightwater.repository.MemberIdentityRepository;
 import com.brightwater.repository.MemberRepository;
 import com.brightwater.repository.SourceRecordRepository;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 
 @Service
@@ -39,24 +52,35 @@ public class MergeService {
     private final SourceRecordRepository records;
     private final MemberRepository members;
     private final MemberIdentityRepository identities;
+    private final ClinicalEventRepository events;
+    private final CareGapRepository gaps;
     private final MatchReviewRepository reviews;
+    private final CareOutcomeRepository outcomes;
     private final ObjectMapper mapper;
     private final UUID tenantId;
 
-    MergeService(SourceRecordRepository records, MemberRepository members,
-                 MemberIdentityRepository identities,
-                 MatchReviewRepository reviews,
-                 ObjectMapper mapper,
-                 @Value("${app.load.tenant-id}") UUID tenantId) {
+    MergeService(SourceRecordRepository records, MemberRepository members, MemberIdentityRepository identities, ClinicalEventRepository events, CareGapRepository gaps, MatchReviewRepository reviews, CareOutcomeRepository outcomes, ObjectMapper mapper, @Value("${app.load.tenant-id}") UUID tenantId) {
         this.records = records;
         this.members = members;
         this.identities = identities;
+        this.events = events;
+        this.gaps = gaps;
         this.reviews = reviews;
+        this.outcomes = outcomes;
         this.mapper = mapper;
         this.tenantId = tenantId;
     }
 
-
+    @EventListener(ApplicationReadyEvent.class)
+    @Transactional
+    public void mergeAll() {
+        Set<UUID> touched = new LinkedHashSet<>();
+        records.findByTenantIdAndRecordTypeAndStatusOrderByEventTimeAscSourceMemberIdAscFingerprintAsc(
+                        tenantId, "MEMBER", "ACCEPTED")
+                .forEach(r -> touched.add(resolve(r)));
+        touched.forEach(this::rebuild);
+        blockDoubtfulPairs();
+    }
 
     private UUID resolve(SourceRecord r) {
         Optional<MemberIdentity> linked = identities.findByTenantIdAndSourceAndSourceMemberId(
@@ -119,9 +143,99 @@ public class MergeService {
         reviews.save(review);
     }
 
+    private void rebuild(UUID memberId) {
+        // Oldest to newest, so later values win
+        List<SourceRecord> rows = records.findForMember(tenantId, memberId);
+        Member m = members.findByTenantIdAndId(tenantId, memberId).orElseThrow();
 
+        Map<String, String> latest = new HashMap<>();
+        Integer year = null;
+        OffsetDateTime contactAt = null;
+        String contactOutcome = null;
+        boolean doNotContact = false;
+        boolean deceased = false;
 
+        for (SourceRecord r : rows) {
+            JsonNode d = r.getPayload();
+            for (String field : List.of("first_name", "last_name", "sex", "preferred_language",
+                    "risk_level", "care_manager", "enrollment_status")) {
+                String value = text(d, field);
+                if (value != null) latest.put(field, value);
+            }
+            String phone = digits(text(d, "phone"));
+            if (phone != null) latest.put("phone", phone);
+            if (d.path("birth_year").isInt()) year = d.path("birth_year").asInt();
 
+            OffsetDateTime at = time(text(d, "last_contact_at"));
+            if (at != null && (contactAt == null || !at.isBefore(contactAt))) {
+                contactAt = at;
+                contactOutcome = text(d, "last_contact_outcome");
+            }
+            String optOut = lower(text(d, "outreach_opt_out"));
+            doNotContact |= optOut == null || !CONSENT_OK.contains(optOut);
+            deceased |= "deceased".equalsIgnoreCase(text(d, "enrollment_status"));
+        }
+
+        // Outcomes logged by care managers survive every later ingest
+        doNotContact |= outcomes.existsByTenantIdAndMemberIdAndOutcome(tenantId, memberId, "OPTED_OUT");
+        deceased |= outcomes.existsByTenantIdAndMemberIdAndOutcome(tenantId, memberId, "DECEASED");
+
+        m.setFirstName(latest.get("first_name"));
+        m.setLastName(latest.get("last_name"));
+        m.setSex(latest.get("sex"));
+        m.setBirthYear(year);
+        m.setPhone(latest.get("phone"));
+        m.setPreferredLanguage(latest.get("preferred_language"));
+        m.setRiskLevel(latest.get("risk_level"));
+        m.setCareManager(latest.get("care_manager"));
+        m.setEnrollmentStatus(deceased ? "deceased" : latest.get("enrollment_status"));
+        m.setLastContactAt(contactAt);
+        m.setLastContactOutcome(contactOutcome);
+        m.setDoNotContact(doNotContact);
+        m.setDeceased(deceased);
+        m.setUpdatedAt(OffsetDateTime.now());
+
+        rebuildGaps(memberId, rows, latest.get("preferred_language"), !doNotContact && !deceased);
+    }
+
+    private void rebuildGaps(UUID memberId, List<SourceRecord> rows, String language, boolean contactable) {
+        gaps.deleteForMember(tenantId, memberId); // also flushes the member changes
+        if (rows.isEmpty()) return;
+
+        OffsetDateTime newest = rows.get(rows.size() - 1).getEventTime();
+        LocalDate snapshot = newest.toLocalDate();
+
+        Set<String> open = new TreeSet<>();
+        for (SourceRecord r : rows) {
+            if (r.getEventTime().isEqual(newest)) {
+                r.getPayload().path("open_gaps").forEach(g -> open.add(g.asString()));
+            }
+        }
+        open.retainAll(MEASURES);
+
+        for (String measure : open) {
+            LocalDate closedOn = events.findClosingDate(tenantId, memberId, measure,
+                    snapshot, LocalDate.of(snapshot.getYear(), 12, 31));
+            gaps.save(new CareGap(tenantId, memberId, measure, snapshot.getYear(),
+                    closedOn == null ? "OPEN" : "CLOSED", closedOn, language, contactable));
+        }
+    }
+
+    /**
+     * Possible duplicates where either side is opted out or deceased: contact neither.
+     */
+    private void blockDoubtfulPairs() {
+        for (MatchReview review : reviews.findByTenantIdAndStatus(tenantId, "PENDING")) {
+            SourceRecord r = records.findById(review.getSourceRecordId()).orElseThrow();
+            UUID other = identities.findByTenantIdAndSourceAndSourceMemberId(
+                    tenantId, r.getSource(), r.getSourceMemberId()).orElseThrow().getMemberId();
+
+            if (isProtected(review.getCandidateMemberId()) || isProtected(other)) {
+                gaps.blockContact(tenantId, review.getCandidateMemberId());
+                gaps.blockContact(tenantId, other);
+            }
+        }
+    }
 
     private boolean isProtected(UUID memberId) {
         Member m = members.findByTenantIdAndId(tenantId, memberId).orElseThrow();
@@ -158,10 +272,47 @@ public class MergeService {
         }
     }
 
+    @Transactional
+    public void mergeMember(UUID memberId) {
+        rebuild(memberId);
+        blockDoubtfulPairs();
+    }
 
 
+    @Transactional
+    public void decide(UUID reviewId, boolean approve) {
+        MatchReview review = reviews.findById(reviewId)
+                .filter(x -> tenantId.equals(x.getTenantId()))
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+        if (!"PENDING".equals(review.getStatus())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT);
+        }
+        SourceRecord r = records.findById(review.getSourceRecordId()).orElseThrow();
+        UUID from = identities.findByTenantIdAndSourceAndSourceMemberId(
+                tenantId, r.getSource(), r.getSourceMemberId()).orElseThrow().getMemberId();
+        UUID to = review.getCandidateMemberId();
+        review.setStatus(approve ? "APPROVED" : "REJECTED");
 
-
+        if (approve && !from.equals(to)) {
+            for (MatchReview other : reviews.findByTenantIdAndCandidateMemberId(tenantId, from)) {
+                if (reviews.existsByTenantIdAndSourceRecordIdAndCandidateMemberId(
+                        tenantId, other.getSourceRecordId(), to)) {
+                    reviews.delete(other);
+                } else {
+                    other.setCandidateMemberId(to);
+                }
+            }
+            identities.reassign(tenantId, from, to);
+            outcomes.reassign(tenantId, from, to);
+            gaps.deleteForMember(tenantId, from);
+            members.delete(members.findByTenantIdAndId(tenantId, from).orElseThrow());
+            rebuild(to);
+        } else {
+            rebuild(from);
+            if (!from.equals(to)) rebuild(to);
+        }
+        blockDoubtfulPairs();
+    }
 }
 
 
