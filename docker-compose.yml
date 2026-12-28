@@ -22,6 +22,7 @@ services:
       - "127.0.0.1:8081:8080"
     volumes:
       - ./data:/app/data:ro
+      - ./build/app.jar:/app/app.jar:ro
     environment:
       DB_URL: jdbc:mysql://mysql:3306/brightwater_db
       DB_USERNAME: root

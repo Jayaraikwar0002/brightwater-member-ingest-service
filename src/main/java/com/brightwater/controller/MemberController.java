@@ -55,8 +55,7 @@ public class MemberController {
 
     @GetMapping("/members/{id}")
     @Transactional
-    public MemberView get(@PathVariable("id") String id, Principal principal,
-                          HttpServletRequest request) {
+    public MemberView get(@PathVariable("id") String id, Principal principal, HttpServletRequest request) {
         UUID memberId = resolveId(id);
         Member m = members.findByTenantIdAndId(tenantId, memberId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));

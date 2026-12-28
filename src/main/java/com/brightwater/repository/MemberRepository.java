@@ -19,6 +19,5 @@ public interface MemberRepository extends JpaRepository<Member, UUID> {
                                 @Param("year") Integer year,
                                 @Param("lastName") String lastName);
 
-    long countByTenantId(UUID tenantId);
-
+    List<Member> findByTenantId(UUID tenantId);
 }

@@ -1,42 +1,30 @@
 package com.brightwater.controller;
 
 import com.brightwater.entity.IngestRun;
-import com.brightwater.repository.IngestRunRepository;
-import com.brightwater.repository.RejectRepository;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.web.bind.annotation.*;
+import com.brightwater.service.AdminRunsService;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
-import java.util.UUID;
 
 @RestController
 @RequestMapping("/api/admin")
 public class AdminRunsController {
 
-    record Reject(UUID recordId, String type, String reason) {
-    }
+    private final AdminRunsService service;
 
-    private final IngestRunRepository runs;
-    private final RejectRepository rejects;
-    private final UUID tenantId;
-
-    AdminRunsController(IngestRunRepository runs, RejectRepository rejects,
-                        @Value("${app.load.tenant-id}") UUID tenantId) {
-        this.runs = runs;
-        this.rejects = rejects;
-        this.tenantId = tenantId;
+    public AdminRunsController(AdminRunsService service) {
+        this.service = service;
     }
 
     @GetMapping("/ingest-runs")
     public List<IngestRun> ingestRuns() {
-        return runs.findTop50ByTenantIdOrderByCreatedAtDesc(tenantId);
+        return service.ingestRuns();
     }
 
     @GetMapping("/rejects")
-    public List<Reject> rejected() {
-        return rejects.findTop100ByTenantIdAndStatus(tenantId, "QUARANTINED").stream()
-                .map(r -> new Reject(r.getId(), r.getRecordType(), r.getQuarantineReason()))
-                .toList();
+    public List<AdminRunsService.Reject> rejected() {
+        return service.rejected();
     }
-
 }
